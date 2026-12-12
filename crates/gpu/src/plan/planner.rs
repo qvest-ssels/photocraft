@@ -617,11 +617,15 @@ impl<'a> Planner<'a> {
     }
 
     /// `check_dividing_shapeless` for a layer drawn atop its clipping base (`composite_atop`), which also
-    /// stays on the CPU for Transparency Shapes Layer off with effects or a special-eight blend.
+    /// stays on the CPU for Transparency Shapes Layer off with effects or a special-eight blend, and
+    /// for a pass-through group whose adjustments act on the base (`clipped_group_passes_through`).
     fn check_clipped(&self, layer: &Layer) -> Result<(), Unsupported> {
         self.check_dividing_shapeless(layer)?;
         if let Some(option) = clipped_on_cpu(layer) {
             return Err(Unsupported(format!("Advanced Blending on `{}`: {option} (composited on the CPU)", layer.name)));
+        }
+        if photocraft_compose::clipped_group_passes_through(layer, self.cx.mode) {
+            return Err(Unsupported(format!("clipped pass-through group `{}` with adjustment layers (composited on the CPU)", layer.name)));
         }
         Ok(())
     }
@@ -1384,8 +1388,13 @@ impl<'a> Planner<'a> {
             return Ok(merged);
         }
         self.effect_layer_base(&mut work);
-        self.effect_paints(&mut work);
-        self.effect_vector_stroke(&mut work);
+        if photocraft_compose::effects::stroke_under_interior(layer) {
+            self.effect_vector_stroke(&mut work);
+            self.effect_paints(&mut work);
+        } else {
+            self.effect_paints(&mut work);
+            self.effect_vector_stroke(&mut work);
+        }
         self.effect_inside_strokes(&mut work);
         self.effect_inner_bevel(&mut work);
         self.effect_alpha(&mut work);
@@ -1523,12 +1532,12 @@ impl<'a> Planner<'a> {
             }
         }
         for &(_, e) in &rev {
-            if let Effect::GradientOverlay { common, gradient, .. } = e {
+            if let Effect::GradientOverlay { common, gradient, dither, .. } = e {
                 l = self.paint(
                     l,
                     content,
                     Cov::One,
-                    &Paint::OverlayGradient(gradient),
+                    &Paint::OverlayGradient(gradient, *dither),
                     common.blend,
                     common.opacity,
                     F_GATE,
@@ -1572,7 +1581,23 @@ impl<'a> Planner<'a> {
         let mut l = work.l;
         let vstroke = work.vstroke;
         let clip = work.clip;
-        if let Some(s) = vstroke {
+        if let Some(mut s) = vstroke {
+            // A premerged layer's stroke takes the layer's mode against the backdrop and covers
+            // the interior effects by its coverage (`effects::paint_vector_stroke`): the opaque
+            // stroke blended onto the backdrop, with the stroke's alpha again.
+            if work.premerge {
+                let src = self.retain(s);
+                let opaque = self.fx_init(clip, src, None, INIT_OPAQUE, 1.0);
+                let mut p = Pass::new(Kernel::Blend, 0);
+                p.a = Some(self.retain(work.w));
+                p.b = Some(opaque);
+                p.mode = layer.blend;
+                p.flags = gamma_flag(layer);
+                p.extra[3] = photocraft_compose::text_gamma(layer);
+                p.clip = Some(clip);
+                let blended = self.emit(p);
+                s = self.fx_init(clip, blended, Some(s), INIT_ALPHA, 1.0);
+            }
             let mut p = Pass::new(Kernel::FxInit, 0);
             p.a = Some(l);
             p.b = Some(self.retain(content));
@@ -1828,7 +1853,7 @@ impl<'a> Planner<'a> {
     fn fx_paint(&self, p: &'a FxPaint, anchor: (f64, f64)) -> Paint<'a> {
         match p {
             FxPaint::Color(c) => Paint::Color(c.to_rgb()),
-            FxPaint::Gradient(g) => Paint::Gradient(g),
+            FxPaint::Gradient(g) => Paint::Gradient(g, false),
             FxPaint::Pattern { name, id, scale } => match photocraft_doc::pattern::find(self.cx.patterns, id, name).filter(|p| p.is_paintable()) {
                 Some(pat) => Paint::Pattern(pat, placement(anchor, true, (0.0, 0.0), *scale, 0.0)),
                 None => Paint::None,
@@ -1873,10 +1898,10 @@ impl<'a> Planner<'a> {
         match paint {
             Paint::None => {}
             Paint::Color(c) => p.color = [c[0], c[1], c[2], 1.0],
-            Paint::Gradient(g) | Paint::OverlayGradient(g) => {
-                // effects::paint_fx: whole-pixel end points (fill_layout::gradient_layout); an
+            Paint::Gradient(g, dither) | Paint::OverlayGradient(g, dither) => {
+                // effects::paint_gradient: whole-pixel end points (fill_layout::gradient_layout); an
                 // overlay is laid out and sampled the overlay way (style + 8 in the shader).
-                let overlay = matches!(paint, Paint::OverlayGradient(_));
+                let overlay = matches!(paint, Paint::OverlayGradient(..));
                 let layout = if overlay { photocraft_compose::fill_layout::overlay_gradient_layout } else { photocraft_compose::fill_layout::gradient_layout };
                 let (angle, scale, offset) = layout(g.style, g.angle, g.scale, g.offset, sb);
                 let style = style_index(g.style) + if overlay { 8.0 } else { 0.0 };
@@ -1885,6 +1910,10 @@ impl<'a> Planner<'a> {
                 p.params[2][0] = offset.0;
                 p.params[2][1] = offset.1;
                 p.params[2][2] = 1.0;
+                // p3.x: dither; p3.y: the depth's levels a dithered pixel is rounded to (0: float),
+                // as compose's effects do.
+                p.params[3][0] = if *dither { 1.0 } else { 0.0 };
+                p.params[3][1] = photocraft_compose::adjustment_quantum(self.cx.depth).unwrap_or(0.0);
                 p.lut = Some(gradient_rows(g));
             }
             Paint::GlowGradient(g, gain) => {
