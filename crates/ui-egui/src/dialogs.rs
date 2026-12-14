@@ -301,6 +301,7 @@ pub(crate) mod params {
                 None => dialog,
             }
         });
+        let dialog = if key == "edit.assignProfile" { filter_dialog::assign_profile_host(app, dialog) } else { dialog };
         // Keep Scale Effects' Preview within this app run, including when the dialog is cancelled (#14994).
         let dialog = if key == crate::filter_dialog::SCALE_EFFECTS {
             let ctx = app.ctx();
@@ -584,6 +585,7 @@ pub(crate) const PROMPTS: &[PromptRow] = &[
     crate::tools::tool_reset::answer,
     crate::analysis::note_alerts::answer,
     crate::analysis::no_data_points_answer,
+    crate::analysis::dialogs::existing_marker_answer,
     delete_group_alert::answer,
     delete_layer_prompt::answer,
     mask_trash_prompt::answer,
@@ -967,6 +969,8 @@ pub mod brush_preset_dialog;
 mod brush_preset_dialog_defaults_tests;
 pub mod caf_ui;
 #[cfg(test)]
+mod calculations_layout_tests;
+#[cfg(test)]
 mod calculations_mask_group_tests;
 #[cfg(test)]
 mod calculations_preview_tests;
@@ -1032,6 +1036,8 @@ pub(super) mod filter_preview_worker;
 pub(crate) mod find_replace_ui;
 pub(crate) mod format_prompts;
 pub mod gallery_ui;
+#[cfg(test)]
+mod gaussian_blur_fraction_tests;
 pub(crate) mod grayscale_mode_prompt;
 #[cfg(test)]
 mod grayscale_mode_prompt_tests;
@@ -1057,6 +1063,8 @@ pub mod new_doc_ui;
 pub mod new_group_ui;
 pub mod new_guide_ui;
 pub mod new_layer_ui;
+#[cfg(test)]
+mod number_field_letter_filter_tests;
 pub mod open_prompt;
 pub mod palette;
 pub mod paragraph_text_size;
@@ -1106,6 +1114,8 @@ mod vector_mask_trash_skip_tests;
 pub(crate) mod video_transform_prompt;
 pub mod vp_ui;
 pub mod wide_angle_ui;
+#[cfg(test)]
+mod workspace_undo_keys_tests;
 
 /// Confirm and cancel a dialog from a test, on the app's own context.
 #[cfg(test)]
