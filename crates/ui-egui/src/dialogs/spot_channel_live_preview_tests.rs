@@ -156,3 +156,46 @@ fn an_alpha_channels_options_preview_nothing() {
     assert_eq!(app.session.active().unwrap().doc.channels[0].opacity, opacity, "Channel Options on an alpha channel changes nothing before OK");
     cancel(&mut app, id).unwrap();
 }
+
+#[test]
+fn unchanged_options_keep_the_channels_own_values() {
+    let mut app = app();
+    app.run("channel.newSpot", json!({"name": "Ink", "color": "#ff0000", "solidity": 55.4})).unwrap();
+    let (before, own) = (history(&app), spots(&app)[0].2);
+    assert!((own - 0.554).abs() < 1e-6);
+    let id = open(&mut app, &json!(0)).unwrap();
+    show(&mut app);
+    set(&mut app, id, "name", json!("Pink"));
+    assert_eq!(spots(&app)[0].2, own, "a name change leaves the solidity at its full precision, not the 55 % shown");
+    set(&mut app, id, "name", json!("Ink"));
+    assert_eq!(history(&app), before, "changed back, nothing is left to preview");
+    cancel(&mut app, id).unwrap();
+    assert_eq!(spots(&app)[0], ("Ink".to_string(), Color::rgb(1.0, 0.0, 0.0), own));
+}
+
+#[test]
+fn cancel_takes_back_only_the_preview_and_in_its_own_document() {
+    // An edit that came in while the dialog was open (automation) stays, in the document and for an Action.
+    let mut app = app();
+    let id = open_new_spot(&mut app).unwrap();
+    show(&mut app);
+    app.run("channel.new", json!({"name": "Between"})).unwrap();
+    set(&mut app, id, "name", json!("Gold"));
+    cancel(&mut app, id).unwrap();
+    let doc = &app.session.active().unwrap().doc;
+    assert!(doc.channels.iter().any(|c| c.name == "Between"), "the edit in between stays");
+    assert!(app.session.journal.iter().any(|(id, _)| id == "channel.new"), "and so does its journal entry");
+
+    // Another document made active while the dialog is open: Cancel takes the channel back from the first one.
+    let mut app = self::app();
+    let first = app.session.active().unwrap().doc.id;
+    let id = open_new_spot(&mut app).unwrap();
+    show(&mut app);
+    assert_eq!(spots(&app).len(), 1);
+    app.run("file.new", json!({"width": 8, "height": 8})).unwrap();
+    let second = app.session.active().unwrap().doc.id;
+    cancel(&mut app, id).unwrap();
+    assert_eq!(app.session.active().unwrap().doc.id, second, "the active document stays active");
+    let first = app.session.documents().iter().find(|st| st.doc.id == first).unwrap();
+    assert!(first.doc.channels.is_empty(), "the preview is gone from the document it was made in");
+}

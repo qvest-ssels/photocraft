@@ -276,12 +276,14 @@ fn shown_values(app: &PhotocraftApp, key: &str) -> Option<DialogFields> {
 }
 
 /// Each pass: the open spot dialog shows its values in the document (#32121). New Spot Channel makes its channel on its
-/// first pass; after that, and in a spot channel's options, a changed value runs `channel.options` under the dialog's
-/// history key, so all of it stays one state that OK or Cancel takes back.
+/// first pass and then applies each changed value with `channel.options`. A spot channel's options note the values they
+/// opened with on their first pass; after that each pass with a change takes the last preview back and applies what
+/// differs from those, so a value changed back is the channel's own again, to its full precision. Every step runs
+/// under the dialog's history key, so all of it is one state that OK or Cancel takes back.
 pub(crate) fn sync_preview(app: &mut PhotocraftApp, ctx: &egui::Context) {
     for key in [NEW_SPOT, COMMAND] {
         let captured = params::captured(app, key);
-        let Some(preview) = captured.get(PREVIEW).and_then(Value::as_object) else { continue };
+        let Some(preview) = captured.get(PREVIEW).and_then(Value::as_object).cloned() else { continue };
         let Some(fields) = shown_values(app, key) else { continue };
         let (Some(history), Some(document)) = (preview.get("key").and_then(Value::as_str), preview.get("document").and_then(Value::as_u64)) else { continue };
         // The dialog edits the document it opened on; another tab shows nothing of it.
@@ -298,31 +300,63 @@ pub(crate) fn sync_preview(app: &mut PhotocraftApp, ctx: &egui::Context) {
         if preview.get("applied") == Some(&values) {
             continue;
         }
-        let made = preview.get("channel").cloned().or_else(|| captured.get("channel").filter(|c| c.is_u64()).cloned());
-        let outcome = match made {
-            Some(channel) => {
-                let mut p = values.clone();
-                p["channel"] = channel.clone();
-                p["coalesce"] = json!(history);
-                app.run(COMMAND, p).map(|_| channel)
-            }
-            None => {
-                if let Some(view) = app.session.active().map(|st| st.channel_view.clone()) {
-                    ctx.data_mut(|data| data.insert_temp(view_memory(history), view));
-                }
-                let mut p = new_spot_params(&fields);
-                p["coalesce"] = json!(history);
-                app.run(NEW_SPOT, p).map(|made| made.get("channel").cloned().unwrap_or(Value::Null))
-            }
-        };
+        let options = key == COMMAND;
         // A refused value is not tried again each pass; OK reports what the command says to it.
-        let channel = outcome.ok().filter(Value::is_u64);
-        if let Some(Value::Object(p)) = app.framework.captured.get_mut(key).and_then(|c| c.get_mut(PREVIEW)) {
-            p.insert("applied".into(), values);
-            if let Some(channel) = channel {
-                p.insert("channel".into(), channel);
+        if options && preview.get("applied").is_none() {
+            // What the options opened with: nothing is applied until a value changes.
+            set_preview(app, key, "opening", values.clone());
+        } else if options {
+            let channel = captured.get("channel").cloned().unwrap_or(Value::Null);
+            take_back(app, ctx, key);
+            let opening = preview.get("opening").and_then(Value::as_object);
+            let mut changed: Map<String, Value> = values
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(k, v)| opening.and_then(|o| o.get(*k)) != Some(*v))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !changed.is_empty() {
+                note_start(app, key, history);
+                changed.insert("channel".into(), channel);
+                changed.insert("coalesce".into(), json!(history));
+                let _ = app.run(COMMAND, Value::Object(changed));
+            }
+        } else if let Some(channel) = preview.get("channel").cloned() {
+            let mut p = values.clone();
+            p["channel"] = channel;
+            p["coalesce"] = json!(history);
+            note_start(app, key, history);
+            let _ = app.run(COMMAND, p);
+        } else {
+            if let Some(view) = app.session.active().map(|st| st.channel_view.clone()) {
+                ctx.data_mut(|data| data.insert_temp(view_memory(history), view));
+            }
+            let mut p = new_spot_params(&fields);
+            p["coalesce"] = json!(history);
+            note_start(app, key, history);
+            let made = app.run(NEW_SPOT, p);
+            if let Some(channel) = made.ok().and_then(|made| made.get("channel").cloned()).filter(Value::is_u64) {
+                set_preview(app, key, "channel", channel);
             }
         }
+        set_preview(app, key, "applied", values);
+    }
+}
+
+/// Sets `field` of the open dialog `key`'s preview.
+fn set_preview(app: &mut PhotocraftApp, key: &str, field: &str, value: Value) {
+    if let Some(Value::Object(p)) = app.framework.captured.get_mut(key).and_then(|c| c.get_mut(PREVIEW)) {
+        p.insert(field.into(), value);
+    }
+}
+
+/// Before a preview step: when it starts a state of its own (the first, or one after another edit), the journal entries
+/// from here on are the preview's, which taking it back removes.
+fn note_start(app: &mut PhotocraftApp, key: &str, history: &str) {
+    if app.session.active().is_some_and(|st| st.coalesce.as_deref() != Some(history)) {
+        let mark = app.session.journal.len();
+        set_preview(app, key, "journal", json!(mark));
     }
 }
 
@@ -337,7 +371,8 @@ enum TakenBack {
     Kept,
 }
 
-/// Takes back the state the open spot dialog `key` previewed in, if it is still the last one.
+/// Takes back the state the spot dialog `key` previewed in, if it is still the last one of the document the dialog
+/// opened on, also when another document is active now.
 fn take_back(app: &mut PhotocraftApp, ctx: &egui::Context, key: &str) -> TakenBack {
     let captured = params::captured(app, key);
     let Some(preview) = captured.get(PREVIEW).filter(|p| p.get("applied").is_some()) else { return TakenBack::Nothing };
@@ -345,8 +380,16 @@ fn take_back(app: &mut PhotocraftApp, ctx: &egui::Context, key: &str) -> TakenBa
         return TakenBack::Nothing;
     };
     let view = ctx.data_mut(|data| data.remove_temp::<photocraft_engine::channel_cmds::ChannelView>(view_memory(history)));
-    let ours = app.session.active().is_some_and(|st| st.doc.id.0 == document && st.coalesce.as_deref() == Some(history));
-    if !ours {
+    if app.session.active().is_some_and(|st| st.doc.id.0 == document) {
+        return take_back_here(app, preview, history, view);
+    }
+    app.with_document(photocraft_doc::DocId(document), |app| Ok(take_back_here(app, preview, history, view))).unwrap_or(TakenBack::Nothing)
+}
+
+/// [`take_back`] in the active document, the one the dialog opened on.
+fn take_back_here(app: &mut PhotocraftApp, preview: &Value, history: &str, view: Option<photocraft_engine::channel_cmds::ChannelView>) -> TakenBack {
+    if app.session.active().is_none_or(|st| st.coalesce.as_deref() != Some(history)) {
+        // New Spot Channel's channel stays; the options' values are applied again at OK either way.
         return if preview.get("channel").is_some() { TakenBack::Kept } else { TakenBack::Nothing };
     }
     if !app.session.rollback() {
@@ -367,6 +410,11 @@ fn take_back(app: &mut PhotocraftApp, ctx: &egui::Context, key: &str) -> TakenBa
         }
     }
     TakenBack::Yes
+}
+
+/// The document a spot dialog previews in: the dialog closes with it.
+pub(crate) fn preview_document(captured: &Value) -> Option<photocraft_doc::DocId> {
+    captured.get(PREVIEW)?.get("document")?.as_u64().map(photocraft_doc::DocId)
 }
 
 /// Cancel, Escape or the close box on a spot dialog: the document, its channels and view, the selection and the history
@@ -552,11 +600,17 @@ pub fn run(app: &mut PhotocraftApp, ctx: &egui::Context, result: ParamResult) {
     let channel = captured.get("channel").cloned().unwrap_or(Value::Null);
     // The preview's state goes, and the command runs as it always did: OK adds one state (#32121).
     let taken = take_back(app, ctx, &result.key);
-    let outcome = if result.key == NEW_SPOT && taken == TakenBack::Kept {
-        // Other changes came after the channel: it stays as the preview made it.
-        Ok(Value::Null)
-    } else if result.key == NEW_SPOT {
-        let made = app.run(NEW_SPOT, new_spot_params(&result.fields));
+    let outcome = if result.key == NEW_SPOT {
+        let kept = captured.get(PREVIEW).and_then(|p| p.get("channel")).cloned().filter(|_| taken == TakenBack::Kept);
+        let made = match kept {
+            // Other changes came after the channel: it stays, with the confirmed values.
+            Some(channel) => {
+                let mut p = new_spot_params(&result.fields);
+                p["channel"] = channel;
+                app.run(COMMAND, p)
+            }
+            None => app.run(NEW_SPOT, new_spot_params(&result.fields)),
+        };
         if made.is_ok() {
             // The framework keeps the row values and their units; the name only when it is a custom one.
             result.remember(ctx);

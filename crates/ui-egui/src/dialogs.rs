@@ -205,8 +205,12 @@ pub(crate) mod params {
             check: Some(crate::transform_tool::check_custom_grid),
             ..ParamFamily::new(crate::transform_tool::owns_custom_grid, crate::transform_tool::run_custom_grid)
         },
-        // The spot dialogs' live preview goes again on Cancel (#32121).
-        ParamFamily { cancel: Some(channel_options_ui::cancel), ..ParamFamily::new(channel_options_ui::owns, channel_options_ui::run) },
+        // The spot dialogs' live preview goes again on Cancel, and with its document (#32121).
+        ParamFamily {
+            cancel: Some(channel_options_ui::cancel),
+            document: Some(channel_options_ui::preview_document),
+            ..ParamFamily::new(channel_options_ui::owns, channel_options_ui::run)
+        },
         ParamFamily { check: Some(merge_channels_ui::check), ..ParamFamily::new(merge_channels_ui::owns, merge_channels_ui::run) },
         // Shadows/Highlights' Load… and Save… read and write .SHH files (#26568).
         ParamFamily {
