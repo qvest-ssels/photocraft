@@ -18,10 +18,16 @@
 //!
 //! The channel a dialog edits (an alpha/spot channel index, `"quickMask"` or `"mask"`) is captured
 //! at open, not a row.
+//!
+//! The two spot dialogs preview live (#32121): New Spot Channel makes its channel as soon as it shows, and both apply
+//! each change of name, ink or solidity (also the colour under an open Color Picker) at once, as one history state
+//! under a key of their own. OK takes that state back and runs the command as before, so it adds one state; Cancel
+//! takes it back. While one of them is on top, a click on the image sets the ink from the active channel
+//! ([`takes_canvas_ink`], #32132).
 
 use craft::ui::contract::Bind;
-use craft::ui::dialog::DialogId;
-use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamDialog, ParamKind, ParamResult};
+use craft::ui::dialog::{DialogId, StackDialog as _, dialog_id};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::UnitKind;
 use craft::ui::runtime::memory::{SaveKey, saved_value, set_saved_value};
 use photocraft_doc::ColorIndicates;
@@ -214,7 +220,10 @@ fn open_with(app: &mut PhotocraftApp, key: &'static str, fields: DialogFields, c
     let kind = kind_of(key, &channel, fields.text("indicates") == Some("spot"));
     if matches!(kind, Kind::Channel | Kind::SpotOptions | Kind::QuickMask | Kind::LayerMask) {
         let opening = params(&fields, &channel);
-        let captured = json!({ "channel": channel, "opening": opening });
+        let mut captured = json!({ "channel": channel, "opening": opening });
+        if kind == Kind::SpotOptions {
+            captured[PREVIEW] = preview_start(app, key);
+        }
         // An alpha channel's options offer the spot name when Spot Color is chosen; a spot channel keeps its own.
         let swap = match (kind, fields.text("name"), fields.text("indicates")) {
             (Kind::Channel, Some(own), Some("masked" | "selected")) => {
@@ -225,8 +234,181 @@ fn open_with(app: &mut PhotocraftApp, key: &'static str, fields: DialogFields, c
         };
         return params::open_param_unsaved(app, key, fields, captured, build(key, kind, swap));
     }
-    let captured = json!({ "channel": channel });
+    let mut captured = json!({ "channel": channel });
+    if kind == Kind::Spot {
+        captured[PREVIEW] = preview_start(app, key);
+    }
     params::open_param(app, key, fields, captured, build(key, kind, None))
+}
+
+/// The captured value's key for a spot dialog's live preview (#32121): its history key, document, where the journal
+/// stood, the automatic name, whether the document was saved as it is, and once shown the values applied last and the
+/// channel.
+const PREVIEW: &str = "preview";
+
+/// A spot dialog's preview as it opens: nothing is applied until the dialog has shown its values.
+fn preview_start(app: &PhotocraftApp, key: &str) -> Value {
+    let Some(st) = app.session.active() else { return Value::Null };
+    json!({
+        "key": format!("spotChannelDialog:{key}:{}:{}", st.doc.id.0, st.revision),
+        "document": st.doc.id.0,
+        "journal": app.session.journal.len(),
+        "autoName": photocraft_engine::channel_cmds::next_alpha_name(&st.doc, "Spot Color"),
+        "saved": st.at_saved_revision(),
+    })
+}
+
+/// Where the channel view from before a New Spot Channel preview is kept, for its Cancel.
+fn view_memory(key: &str) -> egui::Id {
+    egui::Id::unique(("photocraft spot channel preview view", key))
+}
+
+/// The open dialog `key`'s values, with the colour an open Color Picker previews in its Color row.
+fn shown_values(app: &PhotocraftApp, key: &str) -> Option<DialogFields> {
+    let dialogs = &app.framework.dialogs;
+    let id = dialogs.stack().ids().find(|id| dialogs.get_by_id::<HostedParamDialog>(*id).is_some_and(|d| d.key() == Some(key)))?;
+    let dialog = dialogs.get_by_id::<HostedParamDialog>(id)?;
+    let mut fields = dialog.fields().clone();
+    if let Some((_, c)) = dialog.previewed_colors().iter().find(|(row, _)| row == "color") {
+        fields.set("color", FieldValue::Color([c.r, c.g, c.b]));
+    }
+    Some(fields)
+}
+
+/// Each pass: the open spot dialog shows its values in the document (#32121). New Spot Channel makes its channel on its
+/// first pass; after that, and in a spot channel's options, a changed value runs `channel.options` under the dialog's
+/// history key, so all of it stays one state that OK or Cancel takes back.
+pub(crate) fn sync_preview(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    for key in [NEW_SPOT, COMMAND] {
+        let captured = params::captured(app, key);
+        let Some(preview) = captured.get(PREVIEW).and_then(Value::as_object) else { continue };
+        let Some(fields) = shown_values(app, key) else { continue };
+        let (Some(history), Some(document)) = (preview.get("key").and_then(Value::as_str), preview.get("document").and_then(Value::as_u64)) else { continue };
+        // The dialog edits the document it opened on; another tab shows nothing of it.
+        if app.session.active().is_none_or(|st| st.doc.id.0 != document) {
+            continue;
+        }
+        let percent = if key == NEW_SPOT { "solidity" } else { "opacity" };
+        let auto = preview.get("autoName").and_then(Value::as_str).unwrap_or_default();
+        let name = fields.text("name").map(str::trim).filter(|name| !name.is_empty()).unwrap_or(auto);
+        let mut values = json!({ "name": name, "solidity": fields.number(percent).unwrap_or(0.0) });
+        if let Some(c) = fields.color("color") {
+            values["color"] = json!(hex(c));
+        }
+        if preview.get("applied") == Some(&values) {
+            continue;
+        }
+        let made = preview.get("channel").cloned().or_else(|| captured.get("channel").filter(|c| c.is_u64()).cloned());
+        let outcome = match made {
+            Some(channel) => {
+                let mut p = values.clone();
+                p["channel"] = channel.clone();
+                p["coalesce"] = json!(history);
+                app.run(COMMAND, p).map(|_| channel)
+            }
+            None => {
+                if let Some(view) = app.session.active().map(|st| st.channel_view.clone()) {
+                    ctx.data_mut(|data| data.insert_temp(view_memory(history), view));
+                }
+                let mut p = new_spot_params(&fields);
+                p["coalesce"] = json!(history);
+                app.run(NEW_SPOT, p).map(|made| made.get("channel").cloned().unwrap_or(Value::Null))
+            }
+        };
+        // A refused value is not tried again each pass; OK reports what the command says to it.
+        let channel = outcome.ok().filter(Value::is_u64);
+        if let Some(Value::Object(p)) = app.framework.captured.get_mut(key).and_then(|c| c.get_mut(PREVIEW)) {
+            p.insert("applied".into(), values);
+            if let Some(channel) = channel {
+                p.insert("channel".into(), channel);
+            }
+        }
+    }
+}
+
+/// What taking back a spot dialog's preview found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TakenBack {
+    /// The dialog had applied nothing.
+    Nothing,
+    /// Its state is gone again, with the channel view and the journal as they were before it.
+    Yes,
+    /// Another edit, undo or redo came after it: it stays.
+    Kept,
+}
+
+/// Takes back the state the open spot dialog `key` previewed in, if it is still the last one.
+fn take_back(app: &mut PhotocraftApp, ctx: &egui::Context, key: &str) -> TakenBack {
+    let captured = params::captured(app, key);
+    let Some(preview) = captured.get(PREVIEW).filter(|p| p.get("applied").is_some()) else { return TakenBack::Nothing };
+    let (Some(history), Some(document)) = (preview.get("key").and_then(Value::as_str), preview.get("document").and_then(Value::as_u64)) else {
+        return TakenBack::Nothing;
+    };
+    let view = ctx.data_mut(|data| data.remove_temp::<photocraft_engine::channel_cmds::ChannelView>(view_memory(history)));
+    let ours = app.session.active().is_some_and(|st| st.doc.id.0 == document && st.coalesce.as_deref() == Some(history));
+    if !ours {
+        return if preview.get("channel").is_some() { TakenBack::Kept } else { TakenBack::Nothing };
+    }
+    if !app.session.rollback() {
+        return TakenBack::Kept;
+    }
+    // The preview's steps are no steps of an Action being recorded.
+    if let Some(mark) = preview.get("journal").and_then(Value::as_u64).and_then(|m| usize::try_from(m).ok()) {
+        app.session.journal.truncate(mark);
+    }
+    let saved = preview.get("saved").and_then(Value::as_bool) == Some(true);
+    if let Some(st) = app.session.active_mut() {
+        if let Some(view) = view {
+            st.channel_view = view;
+        }
+        // The document is the one that was saved again: it is not marked as changed.
+        if saved {
+            st.saved_revision = st.revision;
+        }
+    }
+    TakenBack::Yes
+}
+
+/// Cancel, Escape or the close box on a spot dialog: the document, its channels and view, the selection and the history
+/// are as they were before it opened (#32121).
+pub(crate) fn cancel(app: &mut PhotocraftApp, ctx: &egui::Context, id: DialogId) {
+    // A state other changes came after stays, as Undo would leave it.
+    for key in [NEW_SPOT, COMMAND] {
+        if dialog_id(key) == id {
+            take_back(app, ctx, key);
+        }
+    }
+}
+
+/// Whether the dialog on top takes a click on the image as its ink (#32132): New Spot Channel, or a spot channel's
+/// options. Channel Options on an alpha channel does not.
+pub(crate) fn takes_canvas_ink(app: &PhotocraftApp, key: &str) -> bool {
+    matches!(key, NEW_SPOT | COMMAND) && params::captured(app, key).get(PREVIEW).is_some_and(Value::is_object)
+}
+
+/// A click at document point `at` with a spot dialog on top: its Color row takes the active channel's value there as a
+/// grey, over the Eyedropper's Sample Size (#32132). A channel stores ink, so no ink is white, full ink black.
+/// `false` off the image or without a channel to read.
+pub(crate) fn take_canvas_ink(app: &mut PhotocraftApp, at: [f64; 2]) -> bool {
+    let size = app.ui.tool_options.eyedropper.size.pixels();
+    let Some(st) = app.session.active() else { return false };
+    let photocraft_engine::channel_cmds::ChannelTarget::Alpha(i) = st.channel_view.target else { return false };
+    let Some(channel) = st.doc.channels.get(i) else { return false };
+    let Some(rect) = photocraft_engine::cmd::sample_cmds::sample_rect(at[0], at[1], size, st.doc.bounds()) else { return false };
+    let (mut sum, mut count) = (0.0_f64, 0.0_f64);
+    for y in rect.y0..rect.y1 {
+        for x in rect.x0..rect.x1 {
+            sum += f64::from(channel.surface.sample_channel(x, y, 0));
+            count += 1.0;
+        }
+    }
+    let value = if count > 0.0 { sum / count } else { return false };
+    let stored = value.clamp(0.0, 1.0) as f32;
+    let gray = if channel.spot.is_some() { 1.0 - stored } else { stored };
+    let Some(top) = app.framework.dialogs.stack().top() else { return false };
+    let Some(dialog) = app.framework.dialogs.get_mut_by_id::<HostedParamDialog>(top) else { return false };
+    dialog.set_field("color", FieldValue::Color([gray; 3]));
+    true
 }
 
 /// Opens New Channel for the current selection: OK runs `select.saveSelection` with the dialog's
@@ -368,7 +550,12 @@ pub(crate) fn last_new_channel_params(ctx: &egui::Context) -> Value {
 pub fn run(app: &mut PhotocraftApp, ctx: &egui::Context, result: ParamResult) {
     let captured = params::captured(app, &result.key);
     let channel = captured.get("channel").cloned().unwrap_or(Value::Null);
-    let outcome = if result.key == NEW_SPOT {
+    // The preview's state goes, and the command runs as it always did: OK adds one state (#32121).
+    let taken = take_back(app, ctx, &result.key);
+    let outcome = if result.key == NEW_SPOT && taken == TakenBack::Kept {
+        // Other changes came after the channel: it stays as the preview made it.
+        Ok(Value::Null)
+    } else if result.key == NEW_SPOT {
         let made = app.run(NEW_SPOT, new_spot_params(&result.fields));
         if made.is_ok() {
             // The framework keeps the row values and their units; the name only when it is a custom one.
@@ -454,3 +641,11 @@ mod channel_options_spot_name_tests;
 #[cfg(test)]
 #[path = "spot_channel_options_rows_tests.rs"]
 mod spot_channel_options_rows_tests;
+
+#[cfg(test)]
+#[path = "spot_channel_live_preview_tests.rs"]
+mod spot_channel_live_preview_tests;
+
+#[cfg(test)]
+#[path = "spot_channel_canvas_ink_tests.rs"]
+mod spot_channel_canvas_ink_tests;

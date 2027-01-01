@@ -45,6 +45,9 @@ pub(crate) enum DialogPick {
     /// Edit › Fill open: a click on the image picks the Foreground colour with the Eyedropper, which the toolbar and the
     /// options bar show as current meanwhile ([`shown_tool`], #14654).
     FillForeground,
+    /// New Spot Channel or a spot channel's options on top: a click on the image sets the ink from the active channel
+    /// with the Eyedropper, which shows as current meanwhile (#32132).
+    SpotInk,
     /// Color Range's sampling.
     ColorRange,
     /// A drag on the image moves the selected shadow's angle and distance.
@@ -112,6 +115,10 @@ pub(crate) fn armed(app: &PhotocraftApp) -> Option<DialogPick> {
             return Some(DialogPick::ParamDropper);
         }
     }
+    // The spot channel dialogs take their ink from the image without opening the Color Picker (#32132).
+    if dialogs.get_by_id::<HostedParamDialog>(top).and_then(|dialog| dialog.key()).is_some_and(|key| super::channel_options_ui::takes_canvas_ink(app, key)) {
+        return Some(DialogPick::SpotInk);
+    }
     // Fill and Stroke both use the Eyedropper to pick the Foreground while on top.
     if dialogs.get_by_id::<HostedParamDialog>(top).and_then(|dialog| dialog.key()).is_some_and(|key| super::fill_ui::owns(key) || super::stroke_ui::owns(key)) {
         return Some(DialogPick::FillForeground);
@@ -129,7 +136,7 @@ pub(crate) fn armed(app: &PhotocraftApp) -> Option<DialogPick> {
 /// image (#26058); otherwise the selected tool. The selected tool itself stays as it is, so work in progress with it (a
 /// path being drawn with the Pen, a lasso outline) is not ended by the dialog, and shows again once it closes.
 pub(crate) fn shown_tool(app: &PhotocraftApp) -> Tool {
-    if armed(app) == Some(DialogPick::FillForeground) || replace_color_open(app) { Tool::Eyedropper } else { app.ui.tool }
+    if matches!(armed(app), Some(DialogPick::FillForeground | DialogPick::SpotInk)) || replace_color_open(app) { Tool::Eyedropper } else { app.ui.tool }
 }
 
 /// Whether Replace Color is open, also under a dialog it opened (the Result swatch's Color Picker).
@@ -512,7 +519,12 @@ fn held(app: &PhotocraftApp) -> Mods {
 pub(crate) fn cursor(app: &PhotocraftApp, pick: DialogPick) -> Cursor {
     let pipette = |badge| Cursor::Painted(PaintedCursor::tool(IconId::new("eyedropper"), PIPETTE_HOTSPOT, badge));
     match pick {
-        DialogPick::TonePicker(_) | DialogPick::WhiteBalance | DialogPick::Color | DialogPick::ParamDropper | DialogPick::FillForeground => pipette(None),
+        DialogPick::TonePicker(_)
+        | DialogPick::WhiteBalance
+        | DialogPick::Color
+        | DialogPick::ParamDropper
+        | DialogPick::FillForeground
+        | DialogPick::SpotInk => pipette(None),
         DialogPick::ColorRange => {
             let badge = app.framework.dialogs.get::<HostedColorRange>().and_then(|dialog| dialog.tool().with_mods(held(app)).badge());
             pipette(badge)

@@ -49,7 +49,7 @@ pub(crate) fn dialog_tool<'a>(scope: &'a ToolScope<'a>, state: &'a mut DialogToo
     let pick = scope.with_app(|app| (app.session.active_index() == Some(host.idx)).then(|| canvas_input::armed(app)).flatten())?;
     // Neither Fill nor Stroke has a control that takes the press, so the host lets it through the dialog's modal layer, which
     // keeps this canvas's view open (`params::open_with` gives every parameter dialog the canvas).
-    if pick == DialogPick::FillForeground {
+    if matches!(pick, DialogPick::FillForeground | DialogPick::SpotInk) {
         let ctx = scope.with_app(|app| app.ctx().clone());
         sampler::pass_tool_gesture(&ctx, host.canvas_id(), CanvasGesture::PRIMARY);
     }
@@ -78,6 +78,7 @@ fn samples(pick: DialogPick) -> bool {
             | DialogPick::Color
             | DialogPick::ParamDropper
             | DialogPick::FillForeground
+            | DialogPick::SpotInk
             | DialogPick::ColorRange
     )
 }
@@ -132,6 +133,8 @@ impl CanvasTool for DialogTool<'_> {
                 // A drag after the press was not measured, so the press is the whole gesture.
                 DialogPick::FillForeground if !mods.alt && crate::stroke_ui::pick_on_canvas(app, at) => (true, true),
                 DialogPick::FillForeground => (canvas_input::pick_fill_foreground(app, at, mods), true),
+                // Dragging, the sample size and keys held were not measured (#32132): one click, one sample.
+                DialogPick::SpotInk => (crate::dialogs::channel_options_ui::take_canvas_ink(app, at), true),
                 DialogPick::ColorRange => (canvas_input::pick_color_range(app, at, mods), !follows),
                 // A drag after the locator's press does nothing (#9648).
                 DialogPick::Locator => (canvas_input::locate(app, at), true),
