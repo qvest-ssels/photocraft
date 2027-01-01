@@ -1248,6 +1248,26 @@ fn threshold_ties_split_like_the_cpu() {
     }
 }
 
+/// The usual one-byte tolerance would hide the 32-level expansion error (#25892).
+fn posterize_32_levels_matches_each_byte() {
+    let Some(mut g) = gpu() else { return };
+    let mut d = Document::new("ramp", Size::new(256, 1), ColorMode::Rgb, SampleType::U8);
+    let mut layer = Layer::raster("ramp", PixelFormat::RGBA8);
+    let data: Vec<f32> = (0..=255u8).flat_map(|x| [x, 255 - x, x, 255]).map(|v| f32::from(v) / 255.0).collect();
+    layer.surface_mut().unwrap().write_region(d.bounds(), &data);
+    d.layers.push(layer);
+    d.layers.push(Layer::new("posterize", LayerContent::Adjustment(Adjustment::Posterize { levels: 32 })));
+    let cpu = photocraft_compose::render(&d, d.bounds());
+    let bytes = |px: [f32; 4]| px.map(|v| (v * 255.0).round() as u8);
+    for comp in [&mut g.comp, &mut g.paged] {
+        let pixels = render_to_vec(comp, &g.device, &g.queue, &d, d.bounds()).unwrap();
+        assert_eq!(pixels.len(), cpu.px.len());
+        for (x, pixel) in pixels.into_iter().enumerate() {
+            assert_eq!(bytes(pixel), bytes(cpu.px[x]), "input {x}");
+        }
+    }
+}
+
 /// A legacy Brightness/Contrast layer at Contrast 100 splits every level where the CPU does,
 /// with a brightness moving the edge (#25569).
 fn legacy_contrast_cut_splits_like_the_cpu() {
@@ -2284,6 +2304,16 @@ fn bevel(style: BevelStyle, up: bool, size: f32, soften: f32) -> Bevel {
     }
 }
 
+/// Inner Bevel, Smooth, Soften 0, no Contour, textured with "checker": the case that takes the
+/// texture gain of #14841.
+fn own_slope_texture(depth: f32, scale: f32, link: bool) -> Bevel {
+    Bevel {
+        depth: 1.0,
+        texture: Some(photocraft_doc::BevelTexture { name: "checker".into(), id: String::new(), scale, depth, invert: false, link, phase: (0.0, 0.0) }),
+        ..bevel(BevelStyle::InnerBevel, true, 7.0, 0.0)
+    }
+}
+
 fn stroke(size: f32, position: StrokePosition, paint: FxPaint) -> StrokeFx {
     StrokeFx { common: FxCommon::new(BlendMode::Normal, 0.9), size, position, paint, overprint: false, fill: Default::default() }
 }
@@ -2454,6 +2484,13 @@ fn effect_cases() -> Vec<(&'static str, Vec<Effect>)> {
                 ..bevel(BevelStyle::InnerBevel, true, 7.0, 1.0)
             })],
         ),
+        // #14841: an Inner Smooth bevel with no Soften and no Contour shades its texture at the
+        // bevel's own slope; the four settings the issue lists (Depth +1, -1, +10, Scale 2).
+        ("bevel texture own slope", vec![Effect::BevelEmboss(own_slope_texture(1.0, 1.0, true))]),
+        ("bevel texture own slope negative depth", vec![Effect::BevelEmboss(own_slope_texture(-1.0, 1.0, true))]),
+        ("bevel texture own slope deep", vec![Effect::BevelEmboss(own_slope_texture(10.0, 1.0, true))]),
+        ("bevel texture own slope scale 2", vec![Effect::BevelEmboss(own_slope_texture(1.0, 2.0, true))]),
+        ("bevel texture own slope scale 2 unlinked", vec![Effect::BevelEmboss(own_slope_texture(1.0, 2.0, false))]),
         (
             "bevel contour",
             vec![Effect::BevelEmboss(Bevel {
@@ -5531,6 +5568,7 @@ const ADJUSTMENTS_AND_FILLS_MATCH_THE_CPU: &[(&str, fn())] = cases![
     special_eight_fill_on_adjustment_layers_matches_cpu,
     hdr_hue_saturation_bright_colours,
     threshold_ties_split_like_the_cpu,
+    posterize_32_levels_matches_each_byte,
     legacy_contrast_cut_splits_like_the_cpu,
     grain_on_a_canvas_larger_than_one_gpu_cell_matches_the_cpu,
     integration_adjustment_fill_opacity_masks_and_hdr_match_cpu,

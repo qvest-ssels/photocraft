@@ -553,6 +553,11 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> vec3<f32> {
 
 fn posterize(v: f32, n: f32) -> f32 {
     let x = round_half_up(clamp(v, 0.0, 1.0) * 255.0);
+    // The byte path expands the five-bit bin by repeating its top bits (#25892).
+    if (n == 32.0 && (op.flags & F_HDR) == 0u) {
+        let k = u32(x) >> 3u;
+        return f32((k << 3u) | (k >> 2u)) / 255.0;
+    }
     let bin = min(floor(x * n / 256.0), n - 1.0);
     return floor(bin * 255.0 / (n - 1.0)) / 255.0;
 }
@@ -2084,8 +2089,16 @@ fn fs_mbevelshade(in: VOut) -> @location(0) vec4<f32> {
 // One bevel shading value (`bevel_maps`' shade_into): highlight (p1.z = 0) or shadow amount for
 // height-gradient scale `depth`, times `region`, with the shading through the gloss contour.
 fn bevel_part(p: vec2<i32>, depth: f32, region: f32) -> f32 {
-    let gx = (ra(p + vec2(1, 0)) - ra(p - vec2(1, 0))) * 0.5 * depth;
-    let gy = (ra(p + vec2(0, 1)) - ra(p - vec2(0, 1))) * 0.5 * depth;
+    var gx = (ra(p + vec2(1, 0)) - ra(p - vec2(1, 0))) * 0.5 * depth;
+    var gy = (ra(p + vec2(0, 1)) - ra(p - vec2(0, 1))) * 0.5 * depth;
+    // p3.y: a measured textured bevel (#14841) takes each difference of the height averaged over
+    // the three pixels across it (`bevel_maps`' smooth_gradient).
+    if (op.p3.y > 0.5) {
+        let up = vec2(0, 1);
+        let rt = vec2(1, 0);
+        gx = (ra(p + rt - up) + ra(p + rt) + ra(p + rt + up) - ra(p - rt - up) - ra(p - rt) - ra(p - rt + up)) * (0.5 / 3.0) * depth;
+        gy = (ra(p + up - rt) + ra(p + up) + ra(p + up + rt) - ra(p - up - rt) - ra(p - up) - ra(p - up + rt)) * (0.5 / 3.0) * depth;
+    }
     let n = vec3(-gx, -gy, 1.0);
     let len = sqrt(n.x * n.x + n.y * n.y + 1.0);
     let shade = (n.x * op.p0.x + n.y * op.p0.y + n.z * op.p0.z) / len;
@@ -2096,7 +2109,8 @@ fn bevel_part(p: vec2<i32>, depth: f32, region: f32) -> f32 {
     if (op.p1.w > 0.5) { k = lut(0, shade) - se; }
     var v = 0.0;
     if (op.p1.z > 0.5) {
-        if (k <= 0.0) { v = clamp(-k / max(se, 1e-3), 0.0, 1.0) * region; }
+        // effects::bevel_maps: an inner bevel lit from the horizon (p3.z) casts no shadow.
+        if (k <= 0.0 && op.p3.z < 0.5) { v = clamp(-k / max(se, 1e-3), 0.0, 1.0) * region; }
     } else if (k > 0.0) {
         v = clamp(k / max(1.0 - se, 1e-3), 0.0, 1.0) * region;
     }
